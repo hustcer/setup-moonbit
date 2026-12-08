@@ -1,48 +1,134 @@
 #!/usr/bin/env pwsh
-if ($env:MOONBIT_INSTALL_VERSION) {
-  $Version = $env:MOONBIT_INSTALL_VERSION
-}
-else {
-  $Version = "latest"
-}
-$Version = $Version -replace '\+', '%2B'
-
-if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64" -and $env:PROCESSOR_ARCHITECTURE -ne "ARM64") {
-  Write-Output "Install Failed:"
-  Write-Output "MoonBit for Windows is currently only available for x86 64-bit && ARM 64-bit Windows.`n"
-  exit 1
-}
-
-$ErrorActionPreference = "Stop"
-$oldMoonHome = $env:MOON_HOME
-if ($env:MOON_HOME) {
-  $MoonHome = $env:MOON_HOME
-}
-else {
-  $MoonHome = Join-Path $HOME ".moon"
-}
-$MoonHome = [System.IO.Path]::GetFullPath($MoonHome)
-$MoonBin = Join-Path $MoonHome "bin"
-$MoonExe = "${MoonBin}\moon.exe"
-$MoonxExe = "${MoonBin}\moonx.exe"
-
-$CLI_MOONBIT = "https://cli.moonbitlang.com"
-if ($env:MOONBIT_INSTALL_DEV) {
-  $MoonbitUri = "$CLI_MOONBIT/binaries/$Version/moonbit-windows-x86_64-dev.zip"
-}
-else {
-  $MoonbitUri = "$CLI_MOONBIT/binaries/$Version/moonbit-windows-x86_64.zip"
-}
-$CoreUri = "$CLI_MOONBIT/cores/core-$Version.zip"
-
+$oldErrorActionPreference = $ErrorActionPreference
 $oldPreference = $ProgressPreference
 $oldPath = $env:Path
+$oldMoonHome = $env:MOON_HOME
+$ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 $installLock = $null
 $stageRoot = $null
 $safeToClean = $true
+$replacingInstallation = $false
+$blockedImage = $null
+$installationFailure = $null
+
+function Wait-MoonBitInstallationFailure {
+  # -NonInteractive also applies when the process has a console. PowerShell
+  # accepts abbreviated parameter names such as -NonI.
+  $nonInteractive = @([System.Environment]::GetCommandLineArgs() | Where-Object {
+    $_.Length -ge 5 -and "-NonInteractive".StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase)
+  }).Count -gt 0
+  if ($nonInteractive -or $env:CI -or $Host.Name -ne "ConsoleHost" -or
+      [Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
+    return
+  }
+
+  Write-Warning "The installer has stopped. This window will stay open so you can read and copy the error message."
+  Read-Host "Press Enter to finish the installer (a temporary PowerShell window may then close)" | Out-Null
+}
+
+function Get-MoonBitInUseMessage([System.Exception]$Failure, [string]$FileName) {
+  while ($Failure.InnerException) {
+    $Failure = $Failure.InnerException
+  }
+  if ($Failure -isnot [System.IO.IOException] -and $Failure -isnot [System.UnauthorizedAccessException]) {
+    return $null
+  }
+  $nativeError = $Failure.HResult -band 0xffff
+  if ($nativeError -notin @(5, 32, 33)) { return $null }
+  $isSharingViolation = $nativeError -in @(32, 33)
+
+  # Directory moves can fail before we reach the per-image checks. Inspect paths
+  # rather than process names so another MoonBit installation is not blamed.
+  $installationPrefix = $MoonHome.TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
+  $programNames = @(
+    foreach ($process in @(Get-Process -ErrorAction SilentlyContinue)) {
+      try {
+        $imagePath = $process.Path
+        if ($imagePath -and $imagePath.StartsWith($installationPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+          [System.IO.Path]::GetFileName($imagePath)
+        }
+      }
+      catch {
+        # Processes owned by other users may not expose their executable path.
+      }
+    }
+  )
+  # Windows can report access denied for a directory containing a locked image.
+  # Probe the images without changing them to distinguish this from an ACL error.
+  if (-not $isSharingViolation -and $programNames.Count -eq 0 -and $nativeError -eq 5) {
+    foreach ($image in @(Get-ChildItem -LiteralPath $MoonBin -Recurse -File -ErrorAction SilentlyContinue)) {
+      if ($image.Extension -ine ".exe" -and $image.Extension -ine ".dll") { continue }
+      $probe = $null
+      try {
+        $probe = [System.IO.File]::Open($image.FullName, 'Open', 'Write', 'ReadWrite, Delete')
+      }
+      catch {
+        $probeFailure = $_.Exception
+        while ($probeFailure.InnerException) { $probeFailure = $probeFailure.InnerException }
+        if (($probeFailure.HResult -band 0xffff) -in @(32, 33)) {
+          $isSharingViolation = $true
+          $programNames += $image.Name
+        }
+      }
+      finally {
+        if ($probe) { $probe.Dispose() }
+      }
+    }
+  }
+  if (-not $isSharingViolation -and $programNames.Count -eq 0) {
+    return $null
+  }
+  if ($FileName) {
+    $programNames += $FileName
+  }
+  $programNames = @($programNames | Sort-Object -Unique)
+  $message = "Cannot update MoonBit in '$MoonHome' because files are in use."
+  if ($programNames.Count -gt 0) {
+    $message += " Close the following programs and run the installer again: $($programNames -join ', ')."
+  }
+  else {
+    $message += " Close any programs using this installation and run the installer again."
+  }
+  if ($programNames -contains "moon-lsp.exe") {
+    $message += " For moon-lsp, close all VSCode windows that have a MoonBit project open before running the installer again."
+  }
+  return $message
+}
 
 try {
+  if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64" -and $env:PROCESSOR_ARCHITECTURE -ne "ARM64") {
+    throw "MoonBit for Windows is currently only available for x86 64-bit && ARM 64-bit Windows."
+  }
+
+  if ($env:MOONBIT_INSTALL_VERSION) {
+    $Version = $env:MOONBIT_INSTALL_VERSION
+  }
+  else {
+    $Version = "latest"
+  }
+  $Version = $Version -replace '\+', '%2B'
+
+  if ($env:MOON_HOME) {
+    $MoonHome = $env:MOON_HOME
+  }
+  else {
+    $MoonHome = Join-Path $HOME ".moon"
+  }
+  $MoonHome = [System.IO.Path]::GetFullPath($MoonHome)
+  $MoonBin = Join-Path $MoonHome "bin"
+  $MoonExe = "${MoonBin}\moon.exe"
+  $MoonxExe = "${MoonBin}\moonx.exe"
+
+  $CLI_MOONBIT = "https://cli.moonbitlang.com"
+  if ($env:MOONBIT_INSTALL_DEV) {
+    $MoonbitUri = "$CLI_MOONBIT/binaries/$Version/moonbit-windows-x86_64-dev.zip"
+  }
+  else {
+    $MoonbitUri = "$CLI_MOONBIT/binaries/$Version/moonbit-windows-x86_64.zip"
+  }
+  $CoreUri = "$CLI_MOONBIT/cores/core-$Version.zip"
+
   [void][System.IO.Directory]::CreateDirectory($MoonHome)
   try {
     $installLock = [System.IO.File]::Open(
@@ -112,6 +198,7 @@ try {
 
   # Copy the old bin first, then overlay the package. This preserves additional
   # user-installed binaries while letting bin publish as one directory.
+  $replacingInstallation = $true
   $mergedBin = Join-Path $stageRoot "merged-bin"
   if ([System.IO.Directory]::Exists($MoonBin)) {
     Copy-Item -LiteralPath $MoonBin -Destination $mergedBin -Recurse -Force
@@ -158,7 +245,8 @@ try {
               )
             }
             catch {
-              throw "MoonBit is currently in use ('$($file.Name)'). Close it and try again."
+              $blockedImage = $file.Name
+              throw
             }
           }
         }
@@ -208,13 +296,37 @@ try {
   }
 
   Copy-Item -Path (Join-Path $newRoot "*") -Destination $MoonHome -Force -ErrorAction Continue
+  $replacingInstallation = $false
+
+  if ($env:Path -split ';' -notcontains $MoonBin) {
+    $currentPath = [System.Environment]::GetEnvironmentVariable("PATH", [System.EnvironmentVariableTarget]::User)
+    [System.Environment]::SetEnvironmentVariable("PATH", "$MoonBin;$currentPath", [System.EnvironmentVariableTarget]::User)
+    Write-Output "Added ~/.moon/bin to the PATH."
+    Write-Output "Please restart your terminal to use moonbit."
+  }
+  else {
+    Write-Output "Moonbit installed successfully."
+  }
+
+  Write-Output "To verify the downloaded binaries, check https://www.moonbitlang.com/download#verifying-binaries for instructions."
+  Write-Output "To know how to add shell completions, run 'moon shell-completion --help'"
 }
 catch {
+  $installationFailure = $_
   Write-Output "Install Failed:"
-  Write-Output $_.Exception.Message
-  exit 1
+  $inUseMessage = $null
+  if ($replacingInstallation) {
+    $inUseMessage = Get-MoonBitInUseMessage -Failure $_.Exception -FileName $blockedImage
+  }
+  if ($inUseMessage) {
+    Write-Output $inUseMessage
+  }
+  else {
+    Write-Output $_.Exception.Message
+  }
 }
 finally {
+  $ErrorActionPreference = $oldErrorActionPreference
   $env:Path = $oldPath
   $env:MOON_HOME = $oldMoonHome
   $ProgressPreference = $oldPreference
@@ -231,15 +343,10 @@ finally {
   }
 }
 
-if ($env:Path -split ';' -notcontains $MoonBin) {
-  $currentPath = [System.Environment]::GetEnvironmentVariable("PATH", [System.EnvironmentVariableTarget]::User)
-  [System.Environment]::SetEnvironmentVariable("PATH", "$MoonBin;$currentPath", [System.EnvironmentVariableTarget]::User)
-  Write-Output "Added ~/.moon/bin to the PATH."
-  Write-Output "Please restart your terminal to use moonbit."
+if ($installationFailure) {
+  # Cleanup and lock release must finish before waiting. Unlike exit, throw
+  # stops an irm | iex installation without closing the user's current shell.
+  # An unhandled exception still gives powershell/pwsh -File an exit code of 1.
+  Wait-MoonBitInstallationFailure
+  throw $installationFailure
 }
-else {
-  Write-Output "Moonbit installed successfully."
-}
-
-Write-Output "To verify the downloaded binaries, check https://www.moonbitlang.com/download#verifying-binaries for instructions."
-Write-Output "To know how to add shell completions, run 'moon shell-completion --help'"

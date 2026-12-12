@@ -1,6 +1,19 @@
 # Changelog
 All notable changes to this project will be documented in this file.
 
+## [1.27] - 2026-12-12
+
+### Bug Fixes
+
+- Stage MoonBit updates before replacing toolchain (#119)
+- Validate archives and protect Windows updates (#121)
+- Prefer 7z for archive extraction on Windows
+
+### Features
+
+- Print MoonBit toolchain versions after setup
+- Resume interrupted MoonBit downloads (#122)
+
 ## [1.26] - 2026-11-10
 
 ### Miscellaneous Tasks

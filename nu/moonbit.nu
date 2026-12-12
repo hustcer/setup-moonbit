@@ -36,10 +36,12 @@ export-env {
 }
 
 def extract-archive [archive: string, destination: string] {
-  let result = if (windows?) {
-    ^unzip -qo $archive -d $destination | complete
-  } else {
+  let result = if not (windows?) {
     ^tar xf $archive --directory $destination | complete
+  } else if (is-installed '7z') {
+    ^7z x -y $'-o($destination)' $archive | complete
+  } else {
+    ^unzip -qo $archive -d $destination | complete
   }
   $result | require-success $'Failed to extract ($archive)'
 }

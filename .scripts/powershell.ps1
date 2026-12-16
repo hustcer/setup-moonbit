@@ -201,29 +201,6 @@
       throw "The downloaded MoonBit core archive is incomplete."
     }
 
-    Write-Output "Bundling core ..."
-    $oldMoonHome = $env:MOON_HOME
-    $oldToolchainRoot = $env:MOON_TOOLCHAIN_ROOT
-    Push-Location -LiteralPath $newCore
-    try {
-      # Let the staged moon find the SDK relative to its own executable.
-      $env:MOON_HOME = $null
-      $env:MOON_TOOLCHAIN_ROOT = $null
-      & $newMoon bundle --warn-list -a --all
-      if ($LASTEXITCODE -ne 0) {
-        throw "Failed to bundle MoonBit core."
-      }
-      & $newMoon bundle --warn-list -a --target wasm-gc --quiet
-      if ($LASTEXITCODE -ne 0) {
-        throw "Failed to bundle MoonBit core for the wasm-gc target."
-      }
-    }
-    finally {
-      $env:MOON_HOME = $oldMoonHome
-      $env:MOON_TOOLCHAIN_ROOT = $oldToolchainRoot
-      Pop-Location
-    }
-
     Merge-MoonBitBin -MoonBin $MoonBin -NewBin $newBin -MergedBin $mergedBin
 
     $rollbackMoves = [Collections.Stack]::new()
@@ -257,7 +234,35 @@
         $rollbackMoves.Push([pscustomobject]@{ From = $publishingPath; To = $staged })
       }
       $publishingPath = $null
-      # Atomically mark the backup disposable only after the last public move.
+
+      # Windows services can keep recently executed files open and block
+      # moving bin. Run from the final paths while rollback is still possible.
+      $installedMoon = Join-Path $MoonBin 'moon.exe'
+      $installedCore = Join-Path $InstallRoot 'lib/core'
+      Write-Output "Bundling core ..."
+      $oldMoonHome = $env:MOON_HOME
+      $oldToolchainRoot = $env:MOON_TOOLCHAIN_ROOT
+      Push-Location -LiteralPath $installedCore
+      try {
+        # Let the installed moon find the SDK relative to its own executable.
+        $env:MOON_HOME = $null
+        $env:MOON_TOOLCHAIN_ROOT = $null
+        & $installedMoon bundle --warn-list -a --all
+        if ($LASTEXITCODE -ne 0) {
+          throw "Failed to bundle MoonBit core."
+        }
+        & $installedMoon bundle --warn-list -a --target wasm-gc --quiet
+        if ($LASTEXITCODE -ne 0) {
+          throw "Failed to bundle MoonBit core for the wasm-gc target."
+        }
+      }
+      finally {
+        $env:MOON_HOME = $oldMoonHome
+        $env:MOON_TOOLCHAIN_ROOT = $oldToolchainRoot
+        Pop-Location
+      }
+
+      # Retire the backup only after both bundle commands succeed.
       [IO.File]::Create("$backupRoot.committed").Dispose()
     }
     catch {

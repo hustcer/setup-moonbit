@@ -92,6 +92,19 @@ def resumed-length [response: record, previous: record, start: int, probe: bool]
     and $content_length in ['' (($end - $start + 1) | into string)]) { $range.length } else { 0 }
 }
 
+def http-error-status [err: record]: nothing -> int {
+  let code = $err.details?.code? | default ''
+  if $code == 'nu::shell::http_error' {
+    let status = $err.msg? | default '' | parse --regex '^HTTP Error (?<status>\d+)\b' | get status.0?
+    if $status != null { return ($status | into int) }
+  }
+  if $code == 'nu::shell::network_failure' {
+    let status = $err.msg? | default '' | parse --regex 'status code (?<status>\d+)\b' | get status.0?
+    if $status != null { return ($status | into int) }
+  }
+  0
+}
+
 def download-body [url: string, files: record, previous: record, offset: int]: nothing -> bool {
   let complete = $offset > 0 and $offset == $previous.length?
   let headers = if $complete {
@@ -102,45 +115,61 @@ def download-body [url: string, files: record, previous: record, offset: int]: n
   } else {
     $ARCHIVE_HEADERS
   }
-  http get --raw --allow-errors -H $headers $url | metadata access {|meta|
-    match $meta.http_response.status {
-      200 => {
-        save --raw --progress (prepare-full-download $meta.http_response $files)
-        true
-      }
-      206 if $offset > 0 => {
-        match (resumed-length $meta.http_response $previous (if $complete { 0 } else { $offset }) $complete) {
-          0 => { false }
-          $total => {
-            if not $complete {
-              save --raw --append --progress (do {
-                if $previous.length? == null { $previous | upsert length $total | save --force $files.state }
-                print $'Resuming download at byte ($offset)'
-                $files.part
-              })
+  # Omit --allow-errors so Nushell 0.118+ streams the body to disk instead of
+  # buffering the whole archive in memory and discarding partial bytes on EOF.
+  try {
+    http get --raw -H $headers $url | metadata access {|meta|
+      match $meta.http_response.status {
+        200 => {
+          save --raw --progress (prepare-full-download $meta.http_response $files)
+          true
+        }
+        206 if $offset > 0 => {
+          match (resumed-length $meta.http_response $previous (if $complete { 0 } else { $offset }) $complete) {
+            0 => { false }
+            $total => {
+              if not $complete {
+                save --raw --append --progress (do {
+                  if $previous.length? == null { $previous | upsert length $total | save --force $files.state }
+                  print $'Resuming download at byte ($offset)'
+                  $files.part
+                })
+              }
+              true
             }
-            true
           }
         }
+        $status => { error make {msg: $'Archive download returned HTTP ($status) for ($url)'} }
       }
-      416 if $offset > 0 => { false }
-      $status => { error make {msg: $'Archive download returned HTTP ($status) for ($url)'} }
     }
+  } catch {|err|
+    let status = http-error-status $err
+    if $offset > 0 and $status == 416 { return false }
+    if $status > 0 { error make {msg: $'Archive download returned HTTP ($status) for ($url)'} }
+    $err.raw
   }
 }
 
 def official-checksum [url: string]: nothing -> string {
-  http get --raw --allow-errors -H $HTTP_HEADERS $'($url).sha256' | metadata access {|meta|
-    match $meta.http_response.status {
-      200 => {
-        let checksum = decode utf-8 | str trim | parse -r '^(?<digest>[0-9a-fA-F]{64})(?:[ \t]+[^\r\n]+)?$' | get digest.0?
-        if $checksum == null { error make {msg: $'Invalid SHA-256 file for ($url)'} }
-        $checksum | str lowercase
+  let response = http get --raw --allow-errors --full -H $HTTP_HEADERS $'($url).sha256'
+  match $response.status {
+    200 => {
+      let body = match ($response.body | describe) {
+        'string' => $response.body
+        'binary' => ($response.body | decode utf-8)
+        _ => { error make {msg: $'Invalid SHA-256 file for ($url)'} }
       }
-      # S3 can return 403 for a missing checksum object, for example for Core.
-      403 | 404 => { '' }
-      $status => { error make {msg: $'Checksum download returned HTTP ($status) for ($url)'} }
+      let checksum = $body | str trim | parse -r '^(?<digest>[0-9a-fA-F]{64})(?:[ \t]+[^\r\n]+)?$' | get digest.0?
+      if $checksum == null { error make {msg: $'Invalid SHA-256 file for ($url)'} }
+      $checksum | str lowercase
     }
+    # S3 can return 403 for a missing checksum object, for example for Core.
+    403 | 404 => { '' }
+    null => {
+      let detail = $response.error? | default 'transport error'
+      error make {msg: $'Checksum download failed for ($url): ($detail)'}
+    }
+    $status => { error make {msg: $'Checksum download returned HTTP ($status) for ($url)'} }
   }
 }
 

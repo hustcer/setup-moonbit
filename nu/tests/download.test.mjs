@@ -38,8 +38,8 @@ function range(start, end = archive.length - 1, options = {}) {
   }
 }
 
-function checksum(body = archive) {
-  return { status: 200, body: `${digest(body)}  archive.tar.gz\n` }
+function checksum(body = archive, headers = {}) {
+  return { status: 200, headers, body: `${digest(body)}  archive.tar.gz\n` }
 }
 
 function startDownload(url, destination, cache) {
@@ -246,6 +246,13 @@ test('MoonBit archive downloads', { timeout: 90_000 }, async (t) => {
     await assert.rejects(stat(failed.destination), { code: 'ENOENT' })
     await assert.rejects(stat(run.part), { code: 'ENOENT' })
     await succeeded(run.start())
+  })
+
+  await t.test('accepts checksum responses with binary or text content types', async () => {
+    for (const [index, contentType] of ['binary/octet-stream', 'application/octet-stream', 'text/plain'].entries()) {
+      const run = scenario(`checksum-type-${index}`, [full()], [checksum(archive, { 'Content-Type': contentType })])
+      await succeeded(run.start())
+    }
   })
 
   await t.test('waits for the lock and resumes streaming bytes after a hard interruption', async () => {

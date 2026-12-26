@@ -110,32 +110,29 @@ CLI_MOONBIT="https://cli.moonbitlang.com"
 moonbit_uri="$CLI_MOONBIT/binaries/$version/moonbit-$target.tar.gz"
 core_uri="$CLI_MOONBIT/cores/core-$version.tar.gz"
 
-moon_home="${MOON_HOME:-$HOME/.moon}"
-bin_dir=$moon_home/bin
+install_root="${MOON_TOOLCHAIN_ROOT:-${MOON_HOME:-$HOME/.moon}}"
+[[ $install_root = /* ]] || install_root="$PWD/$install_root"
+mkdir -p -- "$install_root" || error "Failed to create directory \"$install_root\""
+[[ ! $install_root -ef / ]] || error "Choose a toolchain directory below the filesystem root"
+
+bin_dir=$install_root/bin
 exe=$bin_dir/moon
 moonbit_dest=$HOME/moonbit.tar.gz
-lib_dir=$moon_home/lib
+lib_dir=$install_root/lib
 core_dest=$lib_dir/core.tar.gz
-
-if [[ -z $moon_home ]]; then
-  error "MOON_HOME is not set"
-fi
-
-mkdir -p "$moon_home" ||
-  error "Failed to create directory \"$moon_home\""
 
 echo "Downloading moonbit ..."
 curl --fail --location --progress-bar --output "$moonbit_dest" "$moonbit_uri" ||
   error "Failed to download moonbit from \"$moonbit_uri\""
 
-rm -rf "${moon_home:?}/lib" ||
+rm -rf "${install_root:?}/lib" ||
   error "Failed to remove existing moonbit libraries"
 
-rm -rf "${moon_home:?}/include" ||
+rm -rf "${install_root:?}/include" ||
   error "Failed to remove existing moonbit includes"
 
-tar xf "$moonbit_dest" --directory="$moon_home" ||
-  error "Failed to extract moonbit to \"$moon_home\""
+tar xf "$moonbit_dest" --directory="$install_root" ||
+  error "Failed to extract moonbit to \"$install_root\""
 
 ln -sfn moon "$bin_dir/moonx" ||
   error "Failed to link \"$bin_dir/moonx\" to \"$exe\""
@@ -143,14 +140,10 @@ ln -sfn moon "$bin_dir/moonx" ||
 rm -f "$moonbit_dest" ||
   error "Failed to remove \"$moonbit_dest\""
 
-pushd "$bin_dir" >/dev/null || error "Failed to change directory to \"$bin_dir\""
-  for i in *; do
-    chmod +x "$i" ||
-      error "Failed to make \"$i\" executable"
-  done
-  chmod +x ./internal/tcc ||
-    error "Failed to make tcc executable"
-popd >/dev/null || error "Failed to change directory to previous directory"
+for tool in "$bin_dir"/*; do
+  chmod +x "$tool" || error "Failed to make \"$tool\" executable"
+done
+chmod +x "$bin_dir/internal/tcc" || error "Failed to make tcc executable"
 
 rm -rf "$lib_dir/core" ||
   error "Failed to remove existing core"
@@ -165,18 +158,21 @@ tar xf "$core_dest" --directory="$lib_dir" ||
 rm -f "$core_dest" ||
   error "Failed to remove \"$core_dest\""
 
-echo "Bundling core ..."
-
-PATH=$bin_dir $exe -C "$lib_dir"/core bundle --warn-list -a --all ||
-  error "Failed to bundle core"
-
-if [[ $version == "nightly" ]]; then
-  PATH=$bin_dir $exe -C "$lib_dir"/core bundle --warn-list -a --target llvm ||
-    error "Failed to bundle core for llvm backend"
+if [[ ! -f $bin_dir/moonc || ! -d $install_root/include || ! -d $lib_dir/core ]]; then
+  error "The downloaded MoonBit toolchain is incomplete."
 fi
 
-PATH=$bin_dir $exe -C "$lib_dir"/core bundle --warn-list -a --target wasm-gc --quiet ||
-  error "Failed to bundle core to wasm-gc"
+echo "Bundling core ..."
+
+(
+  # Let the downloaded moon find the SDK relative to its own executable.
+  unset MOON_HOME MOON_TOOLCHAIN_ROOT
+  "$exe" -C "$lib_dir/core" bundle --warn-list -a --all || error "Failed to bundle core"
+  if [[ $version == "nightly" ]]; then
+    "$exe" -C "$lib_dir/core" bundle --warn-list -a --target llvm || error "Failed to bundle core for llvm backend"
+  fi
+  "$exe" -C "$lib_dir/core" bundle --warn-list -a --target wasm-gc --quiet || error "Failed to bundle core to wasm-gc"
+) || exit 1
 
 tildify() {
   if [[ $1 = $HOME/* ]]; then
@@ -187,9 +183,14 @@ tildify() {
   fi
 }
 
-success "moonbit was installed successfully to $Bold_Green$(tildify "$moon_home")"
+success "moonbit was installed successfully to $Bold_Green$(tildify "$install_root")"
 
 echo "To verify the downloaded binaries, check https://www.moonbitlang.com/download#verifying-binaries for instructions."
+
+if [[ -n $MOON_HOME || -n $MOON_TOOLCHAIN_ROOT ]]; then
+  printf 'MoonBit executable: %s\n' "$exe"
+  exit 0
+fi
 
 echo "To know how to add shell completions, run 'moon shell-completion --help'"
 
